@@ -1,0 +1,11 @@
+{
+  "gpu_ceiling_mhz": 1850,
+  "gpu_ceiling_max_mhz": 2000,
+  "gpu_edge_max_c": 80,
+  "cpu_max_c": 80,
+  "nvme_max_c": 68,
+  "vrm_max_c": 95,
+  "ppt_max_w": 200,
+  "min_available_gib": 1.0,
+  "governor_check_s": 5
+}

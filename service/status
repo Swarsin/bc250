@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Board and Qwen4 service status: models, memory, sensors, governor, active profile, disk KV cache."""
+import datetime, json, os, subprocess, sys, urllib.request
+from pathlib import Path
+from importlib.util import spec_from_file_location, module_from_spec
+
+base = Path(__file__).resolve().parent
+os.chdir(base)
+
+def load(name, file):
+    spec = spec_from_file_location(name, base/file)
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def du(path):
+    return sum(f.stat().st_size for f in path.rglob('*') if f.is_file()) if path.exists() else 0
+
+def main():
+    cpu = load('cpu', 'watch-cpu.py')
+    print(datetime.datetime.now().astimezone().isoformat(timespec='seconds'))
+    q = base/'q36/gguf'
+    for label, rel, total in [
+            ('Qwen4 stock', 'Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', 11876524128),
+            ('Qwen4 huihui', 'huihui/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', 11876524128),
+            ('Qwen4 lookup', 'Qwen4-35B-A3B-engram-Q8_0.gguf_file', 21760487616),
+            ('Qwen3.6 Q2', 'Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf', 12070095168)]:
+        p = q/rel
+        n = p.stat().st_size if p.exists() else 0
+        print(f"{label:14} {'present' if n == total else 'MISSING or wrong size'}")
+    sens = cpu.sensors()
+    gpu = sens['amdgpu'].parent
+    temps = {k: int(v.read_text())/1000 for k, v in sens.items()}
+    lim = cpu.LIMITS
+    print(f"Memory available {cpu.available_gib():.2f} GiB   GTT {int((gpu/'device/mem_info_gtt_used').read_text())/2**30:.2f}"
+          f" / {int((gpu/'device/mem_info_gtt_total').read_text())/2**30:.2f} GiB")
+    print(f"Temps GPU edge {temps['amdgpu']:.0f} C, CPU {temps['k10temp']:.1f} C, NVMe {temps['nvme']:.1f} C"
+          f"   (stop at {lim['gpu_edge_max_c']}/{lim['cpu_max_c']}/{lim['nvme_max_c']})")
+    if 'gpu_vrm' in sens:
+        vrm = sens['gpu_vrm'].parent
+        vin = int((vrm/'in0_input').read_text())/1000
+        gpu_mv = int((vrm/'in2_input').read_text())
+        gpu_a = int((vrm/'curr2_input').read_text())/1000
+        gpu_w = int((vrm/'power2_input').read_text())/1e6
+        print(f"VRM temps CPU {temps['cpu_vrm']:.0f} C, GPU {temps['gpu_vrm']:.0f} C (stop at {lim['vrm_max_c']})"
+              f"   GPU {gpu_mv} mV / {gpu_a:.1f} A / {gpu_w:.1f} W   VIN {vin:.2f} V")
+    else:
+        print("VRM telemetry: unavailable (bc250_vrm not loaded)")
+    print(f"PPT {int((gpu/'power1_average').read_text())/1e6:.1f} W (stop at {lim['ppt_max_w']})")
+    try:
+        live = subprocess.check_output(['busctl', '--system', 'get-property', 'com.cyanskillfish.Governor',
+            '/com/cyanskillfish/Governor/Range/Current', 'com.cyanskillfish.Governor.Range', 'Max'],
+            text=True, timeout=2).split()[-1]
+    except (OSError, subprocess.SubprocessError):
+        live = '?'
+    ok = 'ok' if live == str(lim['gpu_ceiling_mhz']) else f"EXPECTED {lim['gpu_ceiling_mhz']}"
+    print(f"GPU governor ceiling {live} MHz ({ok})   CPUs online {Path('/sys/devices/system/cpu/online').read_text().strip()}")
+    active = subprocess.run(['systemctl', '--user', 'is-active', 'bc250-qwen4'], capture_output=True, text=True).stdout.strip()
+    print(f"Service bc250-qwen4: {active}")
+    if active == 'active':
+        pid = subprocess.check_output(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', 'bc250-qwen4'], text=True).strip()
+        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        argv = [a.decode() for a in argv if a]
+        idx = next(i for i, a in enumerate(argv) if a.endswith('serve.py'))
+        serve = load('serve', 'serve.py')
+        cfg = serve.parse(argv[idx+1:])
+        kv = serve.kv_dir(cfg)
+        kvtxt = f"{kv} ({du(kv)/2**20:.0f} MiB used of {cfg.kv_disk_mb} MB)" if cfg.kv_disk_mb else 'off'
+        mode = cfg.mode + (' (opportunistic)' if cfg.mtp_opportunistic else '')
+        print(f"  variant {cfg.variant}   mode {mode}   ctx {cfg.ctx}   chunk {cfg.chunk}   threads {cfg.threads}   KV {cfg.ctk}/{cfg.ctv}")
+        print(f"  disk KV cache {kvtxt}")
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=3) as r:
+                print('  API ready:', json.load(r)['data'][0]['id'], 'at http://127.0.0.1:8000/v1')
+        except OSError as err:
+            print('  API not answering yet:', err)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as err:
+        sys.exit(str(err))

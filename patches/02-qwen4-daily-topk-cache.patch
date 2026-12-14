@@ -1,0 +1,626 @@
+diff --git a/.gitignore b/.gitignore
+index 6674e12..018cfd5 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -57,3 +57,5 @@ TODO.md
+ /speed-bench/qwen38-flash-next/**/*.log
+ /speed-bench/qwen38-flash-next/**/*.log-*
+ /speed-bench/qwen38-flash-next/**/*.jsonl
++
++/tests/test_sample_topk
+diff --git a/Makefile b/Makefile
+index 9e66984..363fd5b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -184,7 +184,7 @@ VULKAN_SHADERS := \
+ 	vulkan/kv_store_q4_key.spv \
+ 	vulkan/kv_store_qwen4.spv \
+ 	vulkan/rms_norm_rope_kv_qwen_quant.spv \
+-	vulkan/top2.spv \
++	vulkan/top2.spv vulkan/sample_topk.spv \
+ 	vulkan/mtp_head_mask.spv \
+ 	vulkan/mtp_head_q8.spv \
+ 	vulkan/mtp_head_q5k.spv \
+@@ -312,6 +312,9 @@ vulkan/moe_q4_k_single.spv: vulkan/moe_matvec.comp
+ vulkan/moe_matvec_fast.spv: vulkan/moe_matvec_fast.comp
+ 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+ 
++vulkan/sample_topk.spv: vulkan/sample_topk.comp
++	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
++
+ vulkan/top2.spv: vulkan/top2.comp
+ 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+ 
+@@ -1317,7 +1320,7 @@ q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o
+ 
+ clean:
+ 	rm -f speed-bench/session_concurrency_bench
+-	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
++	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_sample_topk tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+ 
+ q36_prompt_prefix.o: q36_prompt_prefix.c q36_prompt_prefix.h q36.h
+ 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_prompt_prefix.c
+@@ -1355,7 +1358,7 @@ tests/test_distributed_model: tests/test_distributed_model.c q36_distributed.h q
+ tests/test_distributed_mtp: tests/test_distributed_mtp.c q36_distributed.h q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS)
+ 	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
+ 
+-MODEL_INCLUDES := q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
++MODEL_INCLUDES := q36_qwen4_cache.inc q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
+                   q36_qwen4.inc q36_qwen4_model.inc q36_qwen4_gpu.inc q36_qwen4_batch.inc q36_ssd_route.inc
+ 
+ q36_cpu.o q36_gpu_core.o q36_gpu_core_metal.o q36_gpu_core_metal_test.o q36_sampling_test_core.o: $(MODEL_INCLUDES)
+@@ -1367,6 +1370,9 @@ tests/test_qwen4: tests/test_qwen4.c q36.c $(MODEL_INCLUDES) q36_distributed.o q
+ test-qwen4: tests/test_qwen4
+ 	./tests/test_qwen4
+ 
++tests/test_sample_topk: tests/test_sample_topk.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o
++	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o $(GPU_LDLIBS)
++
+ tests/qwen4_kernels: tests/qwen4_kernels.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o
+ 	$(CC) $(filter-out -ffast-math,$(GPU_CFLAGS)) -I. -o $@ $< q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o $(GPU_LDLIBS)
+ 
+diff --git a/q36.c b/q36.c
+index 52a4bcf..59c669e 100644
+--- a/q36.c
++++ b/q36.c
+@@ -339,6 +339,7 @@ typedef struct {
+     int fd;
+     int ngram_fd;
+     bool ngram_dontcache;
++    struct q36_q4_engram_cache *ngram_cache;
+     char *ngram_path;
+     q36_tensor ngram;
+     q36_tensor (*projection_views)[8];
+@@ -4293,8 +4294,11 @@ static bool model_get_array(const q36_model *m, const char *key, q36_array_ref *
+     return true;
+ }
+ 
++#include "q36_qwen4_cache.inc"
++
+ static void model_close(q36_model *m) {
+     if (!m) return;
++    q36_q4_engram_cache_free(m->ngram_cache);
+     free(m->ngram_path);
+     free(m->projection_views);
+     free(m->kv);
+@@ -13209,9 +13213,50 @@ int q36_session_argmax_excluding(q36_session *s, int excluded_id) {
+     return best;
+ }
+ 
++#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
++/* The candidate list has already been stably ordered. Run the unchanged
++ * CPU probability/filter/RNG code on the compact list, then map the id. */
++static int q36_q4_sample_pairs(const q36_topk_pair *pairs, int k, float temperature,
++                                float top_p, float min_p, uint64_t *rng) {
++    float values[64];
++    for (int i=0;i<k;i++) {
++        if (pairs[i].id>=Q36_N_VOCAB || !isfinite(pairs[i].logit)) return -1;
++        values[i]=pairs[i].logit;
++    }
++    int rank=q36_sample_top_p_min_p(values,k,temperature,k,top_p,min_p,rng,NULL);
++    return rank<0 ? -1 : (int)pairs[rank].id;
++}
++#endif
++
++static bool q36_try_sample_topk(q36_session *s, int excluded, float temperature, int k,
++                                 float top_p, float min_p, uint64_t *rng, int *token) {
++#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
++    if (s->logits_host_valid || !s->gpu_top2_valid || k<1 || k>64 || !(temperature>0) ||
++        s->engine->backend!=Q36_BACKEND_VULKAN || s->engine->variant!=Q36_VARIANT_QWEN4_35B)
++        return false;
++    const char *setting=getenv("Q36_VK_SAMPLE_TOPK");
++    if (!setting || strcmp(setting,"1")) return false;
++    q36_q4_state *st=s->runtime;
++    q36_q4_gpu *g=st ? st->gpu : NULL;
++    if (!g) return false;
++    q36_topk_pair pairs[64];
++    *token=-1;
++    if (q36_gpu_sample_topk(g->v[Q4_GATE],g->v[Q4_LOGITS],Q36_N_VOCAB,k,excluded) &&
++        q36_gpu_tensor_read(g->v[Q4_GATE],0,pairs,k*sizeof(*pairs)))
++        *token=q36_q4_sample_pairs(pairs,k,temperature,top_p,min_p,rng);
++    return true;
++#else
++    (void)s; (void)excluded; (void)temperature; (void)k;
++    (void)top_p; (void)min_p; (void)rng; (void)token;
++    return false;
++#endif
++}
++
+ int q36_session_sample(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
+     if (!s || !s->logits) return -1;
+     if (!rng || temperature <= 0.0f) return q36_session_argmax(s);
++    int sampled;
++    if (q36_try_sample_topk(s,-1,temperature,top_k,top_p,min_p,rng,&sampled)) return sampled;
+     if (!q36_session_ensure_logits_host(s)) return -1;
+     return q36_sample_top_p_min_p(s->logits, Q36_N_VOCAB, temperature,
+                                   top_k, top_p, min_p, rng, s->sample_probs);
+@@ -13222,6 +13267,8 @@ int q36_session_sample_excluding(q36_session *s, int excluded_id,
+                                   float min_p, uint64_t *rng) {
+     if (!s || excluded_id < 0 || excluded_id >= (int)Q36_N_VOCAB) return -1;
+     if (!rng || temperature <= 0.0f) return q36_session_argmax_excluding(s, excluded_id);
++    int sampled;
++    if (q36_try_sample_topk(s,excluded_id,temperature,top_k,top_p,min_p,rng,&sampled)) return sampled;
+     if (!q36_session_ensure_logits_host(s)) return -1;
+     float saved = s->logits[excluded_id];
+     s->logits[excluded_id] = -INFINITY;
+diff --git a/q36_gpu.h b/q36_gpu.h
+index 9b60389..1933ecd 100644
+--- a/q36_gpu.h
++++ b/q36_gpu.h
+@@ -790,6 +790,11 @@ int q36_gpu_top2_tensor(
+         const q36_gpu_tensor *logits,
+         uint32_t              count);
+ 
++/* Vulkan only. Bit 31 of the leading id signals non-finite input. */
++typedef struct { uint32_t id; float logit; } q36_topk_pair;
++int q36_gpu_sample_topk(q36_gpu_tensor *out, const q36_gpu_tensor *logits,
++                        uint32_t count, uint32_t k, int excluded);
++
+ /* Two ids per row, with one optional token excluded from the search. */
+ int q36_gpu_top2_rows_tensor(q36_gpu_tensor *out_ids,
+                             const q36_gpu_tensor *logits,
+diff --git a/q36_qwen4.inc b/q36_qwen4.inc
+index 781dcbe..074bfef 100644
+--- a/q36_qwen4.inc
++++ b/q36_qwen4.inc
+@@ -100,29 +100,33 @@ static bool q36_q4_ngram_read(const q36_model *m, const uint32_t *rows, uint32_t
+ #endif
+     for (uint32_t h = 0; h < count; h++) {
+         if (rows[h] >= m->ngram.dim[1]) return false;
+-        uint64_t off = m->ngram.abs_offset + (uint64_t)rows[h] * stride;
+-        size_t done = 0;
+-        while (done < stride) {
+-            ssize_t n;
++        q36_q4_engram_cache *cache=m->ngram_cache;
++        if (!cache || !q36_q4_engram_cache_access(cache,rows[h],raw,false)) {
++            uint64_t off = m->ngram.abs_offset + (uint64_t)rows[h] * stride;
++            size_t done = 0;
++            while (done < stride) {
++                ssize_t n;
+ #if defined(__linux__) && defined(RWF_DONTCACHE)
+-            if (m->ngram_dontcache) {
+-                struct iovec row = {raw + done,stride - done};
+-                n = preadv2(m->ngram_fd,&row,1,off + done,RWF_DONTCACHE);
+-            } else
++                if (m->ngram_dontcache) {
++                    struct iovec row = {raw + done,stride - done};
++                    n = preadv2(m->ngram_fd,&row,1,off + done,RWF_DONTCACHE);
++                } else
+ #endif
+-                n = pread(m->ngram_fd,raw + done,stride - done,off + done);
+-            if (n < 0 && errno == EINTR) continue;
+-            if (n <= 0) return false;
+-            done += (size_t)n;
+-        }
++                    n = pread(m->ngram_fd,raw + done,stride - done,off + done);
++                if (n < 0 && errno == EINTR) continue;
++                if (n <= 0) return false;
++                done += (size_t)n;
++            }
+ #ifdef POSIX_FADV_DONTNEED
+-        if (page > 0) {
+-            /* Older kernels ignore eviction hints for partial pages. */
+-            uint64_t lo = off - off % page, hi = align_up(off+stride,page);
+-            if (lo >= m->ngram.abs_offset && hi <= m->ngram.abs_offset + m->ngram.bytes)
+-                posix_fadvise(m->ngram_fd,lo,hi-lo,POSIX_FADV_DONTNEED);
+-        }
++            if (page > 0) {
++                /* Older kernels ignore eviction hints for partial pages. */
++                uint64_t lo = off - off % page, hi = align_up(off+stride,page);
++                if (lo >= m->ngram.abs_offset && hi <= m->ngram.abs_offset + m->ngram.bytes)
++                    posix_fadvise(m->ngram_fd,lo,hi-lo,POSIX_FADV_DONTNEED);
++            }
+ #endif
++            if (cache) q36_q4_engram_cache_access(cache,rows[h],raw,true);
++        }
+         if (!q36_dequantize_row_from_ptr(m->ngram.type, raw, out + h * width, width)) return false;
+     }
+     return true;
+diff --git a/q36_qwen4_cache.inc b/q36_qwen4_cache.inc
+new file mode 100644
+index 0000000..ba72f24
+--- /dev/null
++++ b/q36_qwen4_cache.inc
+@@ -0,0 +1,88 @@
++/* Model-local, eight-way set associative LRU. One allocation covers data,
++ * keys, recency lists, mutexes and counters. No lock is held across I/O. */
++enum { Q4_WAYS=8, Q4_LOCKS=64 };
++typedef struct {
++    uint32_t key[Q4_WAYS];
++    uint8_t order[Q4_WAYS], used;
++} q36_q4_set;
++
++typedef struct {
++    pthread_mutex_t mu;
++    uint64_t hits, misses;
++} q36_q4_stripe;
++
++typedef struct q36_q4_engram_cache {
++    q36_q4_stripe stripe[Q4_LOCKS];
++    uint32_t sets, stride;
++    q36_q4_set set[];
++} q36_q4_engram_cache;
++
++static q36_q4_engram_cache *q36_q4_engram_cache_create(size_t bytes, uint32_t stride) {
++    if (!stride || stride>640 || bytes<=sizeof(q36_q4_engram_cache) || bytes>256u*1024*1024) return NULL;
++    size_t per=sizeof(q36_q4_set)+Q4_WAYS*stride;
++    uint32_t sets=(bytes-sizeof(q36_q4_engram_cache))/per;
++    if (!sets) return NULL;
++    size_t size=sizeof(q36_q4_engram_cache)+sets*per;
++    q36_q4_engram_cache *c=malloc(size);
++    if (!c) return NULL;
++    /* Commit the row storage at startup so a mostly cold cache doesn't
++     * hide its eventual memory cost from the board's guard. */
++    memset(c,0,sizeof(*c)+sets*sizeof(q36_q4_set));
++    memset(c->set+sets,0xff,(size_t)sets*Q4_WAYS*stride);
++    c->sets=sets;
++    c->stride=stride;
++    for (unsigned i=0; i<Q4_LOCKS; ++i) {
++        if (pthread_mutex_init(&c->stripe[i].mu,NULL)) {
++            while (i) pthread_mutex_destroy(&c->stripe[--i].mu);
++            free(c);
++            return NULL;
++        }
++    }
++    return c;
++}
++
++static void q36_q4_engram_cache_free(q36_q4_engram_cache *c) {
++    if (!c) return;
++    uint64_t hits=0, misses=0;
++    for (unsigned i=0; i<Q4_LOCKS; ++i) {
++        hits+=c->stripe[i].hits;
++        misses+=c->stripe[i].misses;
++        pthread_mutex_destroy(&c->stripe[i].mu);
++    }
++    fprintf(stderr,"q36: engram rows=%u hits=%" PRIu64 " misses=%" PRIu64 "\n",
++            c->sets*Q4_WAYS,hits,misses);
++    free(c);
++}
++
++static bool q36_q4_engram_cache_access(q36_q4_engram_cache *c, uint32_t key, uint8_t *raw, bool insert) {
++    uint32_t hash=key*2654435769u;
++    uint32_t index=((uint64_t)hash*c->sets)>>32;
++    q36_q4_stripe *stripe=&c->stripe[index%Q4_LOCKS];
++    q36_q4_set *s=&c->set[index];
++    uint8_t *data=(uint8_t *)(c->set+c->sets)+(size_t)index*Q4_WAYS*c->stride;
++    pthread_mutex_lock(&stripe->mu);
++    unsigned rank=0;
++    while (rank<s->used && s->key[s->order[rank]]!=key) ++rank;
++    bool found=rank<s->used;
++    if (!insert) {
++        if (found) ++stripe->hits;
++        else ++stripe->misses;
++    }
++    if (insert || found) {
++        uint8_t slot;
++        if (found) {
++            slot=s->order[rank];
++            /* Another reader may have filled this immutable row on our miss. */
++            if (!insert) memcpy(raw,data+slot*c->stride,c->stride);
++        } else {
++            if (s->used<Q4_WAYS) slot=s->used++;
++            else slot=s->order[--rank];
++            s->key[slot]=key;
++            memcpy(data+slot*c->stride,raw,c->stride);
++        }
++        memmove(s->order+1,s->order,rank);
++        s->order[0]=slot;
++    }
++    pthread_mutex_unlock(&stripe->mu);
++    return found;
++}
+diff --git a/q36_qwen4_model.inc b/q36_qwen4_model.inc
+index 8159928..3250ef1 100644
+--- a/q36_qwen4_model.inc
++++ b/q36_qwen4_model.inc
+@@ -293,6 +293,16 @@ static void q36_q4_bind(q36_weights *w, q36_model *m, q36_q4_mtp_weights *mtp) {
+ /* N-gram rows are small random reads across a multi-GB table. Let Linux
+  * discard newly fetched pages without evicting ones another reader uses. */
+ static void q36_q4_ngram_fd(q36_model *m, int fd, const char *path) {
++    const char *mb=getenv("Q36_QWEN4_ENGRAM_CACHE_MB");
++    if (mb && *mb && strcmp(mb,"0") && g_q36_shape.variant==Q36_VARIANT_QWEN4_35B) {
++        if (strcmp(mb,"64") && strcmp(mb,"128") && strcmp(mb,"256"))
++            q36_die("Q36_QWEN4_ENGRAM_CACHE_MB must be 0, 64, 128 or 256");
++        uint64_t stride;
++        if (!tensor_nbytes(m->ngram.type,m->ngram.dim[0],&stride) || stride>640)
++            q36_die("unsupported engram cache stride");
++        m->ngram_cache=q36_q4_engram_cache_create((size_t)atoi(mb)*1024*1024,stride);
++        if (!m->ngram_cache) q36_die("cannot allocate engram cache");
++    }
+     m->ngram_fd = fcntl(fd,F_DUPFD_CLOEXEC,3);
+     if (m->ngram_fd < 0) q36_die_errno("cannot open n-grams",path);
+ #ifdef POSIX_FADV_RANDOM
+diff --git a/q36_vulkan.c b/q36_vulkan.c
+index 226c7c0..1cea2e6 100644
+--- a/q36_vulkan.c
++++ b/q36_vulkan.c
+@@ -293,7 +293,8 @@ typedef struct {
+     q36_vk_kernel kv_store_q4_key;
+     q36_vk_kernel kv_store_qwen4;
+     q36_vk_kernel rms_norm_rope_kv_quant;
+-    q36_vk_kernel top2;
++    q36_vk_kernel top2, sample_topk;
++    q36_gpu_tensor *sample_part[2];
+     q36_vk_kernel mtp_head_mask;
+     q36_vk_kernel mtp_head_q8;
+     q36_vk_kernel mtp_head_q5k;
+@@ -3449,6 +3450,7 @@ int q36_gpu_init(void) {
+     q36_vk.rms_norm_rope = Q36_VK_KERNEL("vulkan/rms_norm_rope_qwen.spv", 3, 24, 1u << 2);
+     q36_vk.rms_norm_rope_kv = Q36_VK_KERNEL("vulkan/rms_norm_rope_kv_qwen.spv", 5, 24,
+                                             (1u << 2) | (1u << 4));
++    q36_vk.sample_topk = Q36_VK_KERNEL("vulkan/sample_topk.spv", 2, 16, 1u << 1);
+     q36_vk.top2 = Q36_VK_KERNEL("vulkan/top2.spv", 3, 16, (1u << 1) | (1u << 2));
+     q36_vk.mtp_head_mask = Q36_VK_KERNEL("vulkan/mtp_head_mask.spv", 3, 8, 1u << 0);
+     q36_vk.mtp_head_q8 = Q36_VK_KERNEL("vulkan/mtp_head_q8.spv", 4, 20, 1u << 2);
+@@ -4310,6 +4312,11 @@ void q36_gpu_cleanup(void) {
+     q36_vk.top2_part = NULL;
+     q36_vk.top2_part_bytes = 0;
+     q36_vk_kernel_destroy(&q36_vk.ffn_tail);
++    for (int i=0; i<2; ++i) {
++        q36_vk_tensor_free_unlocked(q36_vk.sample_part[i]);
++        q36_vk.sample_part[i]=NULL;
++    }
++    q36_vk_kernel_destroy(&q36_vk.sample_topk);
+     q36_vk_kernel_destroy(&q36_vk.top2);
+     q36_vk_kernel_destroy(&q36_vk.mtp_head_mask);
+     q36_vk_kernel_destroy(&q36_vk.mtp_head_q8);
+@@ -10116,6 +10123,38 @@ int q36_gpu_mtp_head_tensor(q36_gpu_tensor *out,
+     return ok;
+ }
+ 
++int q36_gpu_sample_topk(q36_gpu_tensor *out, const q36_gpu_tensor *logits,
++                        uint32_t count, uint32_t k, int excluded) {
++    if (!count || count>248320 || !k || k>64 || k>count ||
++        !q36_gpu_tensor_range_ok(logits,0,count*sizeof(float)) ||
++        !q36_gpu_tensor_range_ok(out,0,k*sizeof(q36_topk_pair))) return 0;
++    struct { uint32_t count, k, first; int32_t excluded; } pc={count,k,1,excluded};
++    const q36_gpu_tensor *src=logits;
++    int ok=1;
++    pthread_mutex_lock(&q36_vk_mu);
++    for (unsigned pass=0; ok; pass++) {
++        uint32_t groups=(pc.count+255)/256;
++        q36_gpu_tensor *dst=out;
++        if (groups>1) {
++            // Fixed maxima at 248320 entries and k=64. Later passes only shrink.
++            unsigned slot=pass&1;
++            if (!q36_vk.sample_part[slot])
++                q36_vk.sample_part[slot]=q36_vk_tensor_alloc_scratch_unlocked(
++                    (slot ? 243u : 970u)*64*sizeof(q36_topk_pair));
++            dst=q36_vk.sample_part[slot];
++        }
++        const q36_gpu_tensor *bindings[]={src,dst};
++        ok=dst && q36_vk_run_unlocked("sample_topk",&q36_vk.sample_topk,
++                                        bindings,&pc,sizeof(pc),groups,1,1);
++        if (groups==1) break;
++        src=dst;
++        pc.count=groups*k;
++        pc.first=0;
++    }
++    pthread_mutex_unlock(&q36_vk_mu);
++    return ok;
++}
++
+ int q36_gpu_top2_tensor(q36_gpu_tensor *out_ids,
+                         const q36_gpu_tensor *logits,
+                         uint32_t count) {
+diff --git a/tests/test_qwen4.c b/tests/test_qwen4.c
+index 448a31b..de7c21a 100644
+--- a/tests/test_qwen4.c
++++ b/tests/test_qwen4.c
+@@ -227,6 +227,35 @@ static void test_packed_projections(void) {
+           inject->bytes+down->bytes == pair.bytes,"packed projection tail");
+ }
+ 
++static void test_cache_rows(void *arg, uint64_t first, uint64_t end) {
++    q36_q4_engram_cache *c=arg;
++    for (uint64_t t=first;t<end;t++) {
++        uint32_t id=(t*7)%19, raw=id;
++        q36_q4_engram_cache_access(c,id,(uint8_t *)&raw,true);
++        raw=UINT32_MAX;
++        if (q36_q4_engram_cache_access(c,id,(uint8_t *)&raw,false))
++            check(raw==id,"no torn or mismatched concurrent row");
++    }
++}
++
++static void test_cache(void) {
++    size_t budget=sizeof(q36_q4_engram_cache)+sizeof(q36_q4_set)+4*Q4_WAYS;
++    check(!q36_q4_engram_cache_create(budget-1,4),"budget includes metadata");
++    q36_q4_engram_cache *c=q36_q4_engram_cache_create(budget,4);
++    check(c && c->sets==1,"one bounded set");
++    for (uint32_t i=0;i<Q4_WAYS;i++)
++        check(!q36_q4_engram_cache_access(c,i,(uint8_t *)&i,true),"cold insertion");
++    uint32_t raw=123;
++    check(q36_q4_engram_cache_access(c,0,(uint8_t *)&raw,false) && raw==0,"touch LRU");
++    raw=UINT32_MAX;
++    q36_q4_engram_cache_access(c,raw,(uint8_t *)&raw,true);
++    check(!q36_q4_engram_cache_access(c,1,(uint8_t *)&raw,false),"evict oldest untouched");
++    check(q36_q4_engram_cache_access(c,0,(uint8_t *)&raw,false),"most recent survives");
++    check(q36_q4_engram_cache_access(c,UINT32_MAX,(uint8_t *)&raw,false) && raw==UINT32_MAX,"full key");
++    q36_parallel_for_rows(100000,1,8,test_cache_rows,c);
++    q36_q4_engram_cache_free(c);
++}
++
+ static void test_ngram(void) {
+     g_q36_q4_ple.multiplier[0] = 3;
+     g_q36_q4_ple.multiplier[1] = 5;
+@@ -279,6 +308,17 @@ static void test_ngram(void) {
+         for (int j = 0; j < 128; j++)
+             check(gathered[r * 128 + j] == (float)(j % 32 - 16 + (int)ids[r]) * (j / 32 + 1) / 8,
+                   "Q8_0 engram signed values, scale and row stride");
++    m.ngram_cache=q36_q4_engram_cache_create(65536,sizeof(blocks[0]));
++    check(m.ngram_cache!=NULL,"cache allocation");
++    float cached[256];
++    for (int rep=0;rep<2;rep++)
++        check(q36_q4_ngram_read(&m,ids,2,cached) && !memcmp(gathered,cached,sizeof(cached)),
++              "Q8_0 rows bit identical on miss and hit");
++    m.ngram.dim[1]=3;
++    id=2;
++    for (int rep=0;rep<2;rep++)
++        check(!q36_q4_ngram_read(&m,&id,1,cached),"never cache a failed read");
++    q36_q4_engram_cache_free(m.ngram_cache);
+     fclose(fp);
+ }
+ 
+@@ -361,7 +401,7 @@ static void test_layer_slices(const char *path) {
+ int main(int argc, char **argv) {
+     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
+     test_vector_exp(); test_f32_dot(); test_softmax(); test_delta_state(); test_dense_mixed_ffn();
+-    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail();
++    test_attention_head(); test_packed_projections(); test_ngram(); test_cache(); test_sparse_tail();
+     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
+     if (argc == 2) test_layer_slices(argv[1]);
+     return 0;
+diff --git a/tests/test_sample_topk.c b/tests/test_sample_topk.c
+new file mode 100644
+index 0000000..e77368e
+--- /dev/null
++++ b/tests/test_sample_topk.c
+@@ -0,0 +1,79 @@
++#include "../q36.c"
++
++static void require(bool ok, const char *why) {
++    if (!ok) { fprintf(stderr,"FAIL: %s\n",why); exit(1); }
++}
++
++static int order(const void *a, const void *b) {
++    const q36_topk_pair *x=a, *y=b;
++    if (x->logit!=y->logit) return x->logit>y->logit ? -1 : 1;
++    return (x->id>y->id)-(x->id<y->id);
++}
++
++int main(int argc, char **argv) {
++    bool gpu=argc==2 && !strcmp(argv[1],"--vulkan");
++    require(gpu || argc==1,"usage: test_sample_topk [--vulkan]");
++    g_q36_shape=Q36_SHAPE_35B_A3B;
++    const uint32_t n=248320;
++    float *x=xmalloc(n*sizeof(*x));
++    q36_topk_pair *sorted=xmalloc(n*sizeof(*sorted)), got[64];
++    q36_gpu_tensor *input=NULL,*output=NULL;
++    if (gpu) {
++        require(q36_gpu_init(),"Vulkan init");
++        input=q36_gpu_tensor_alloc(n*sizeof(float));
++        output=q36_gpu_tensor_alloc(sizeof(got));
++        require(input && output,"allocate");
++    }
++    const int sizes[]={1,20,64};
++    for (int test=0;test<5;test++) {
++        int excluded=test==2 ? 0 : -1;
++        for (uint32_t i=0;i<n;i++) {
++            x[i]=test==0 ? (float)((i*2654435769u)>>12)/65536.f :
++                 test==1 ? (i%2 ? 0.f : -0.f) : (float)(i%73);
++        }
++        if (test==2) x[0]=100;
++        if (test==3) { x[5]=NAN; x[1024]=-INFINITY; x[n-1]=INFINITY; }
++        if (test==4) for (uint32_t i=0;i<n;i++) x[i]=-INFINITY;
++        unsigned count=0;
++        for (uint32_t i=0;i<n;i++) if (isfinite(x[i]) && (int)i!=excluded)
++            sorted[count++]=(q36_topk_pair){i,x[i]};
++        qsort(sorted,count,sizeof(*sorted),order);
++        if (gpu) require(q36_gpu_tensor_write(input,0,x,n*sizeof(float)),"upload");
++        for (int j=0;j<3;j++) {
++            int k=sizes[j];
++            if (gpu) {
++                require(q36_gpu_sample_topk(output,input,n,k,excluded) &&
++                        q36_gpu_tensor_read(output,0,got,k*sizeof(*got)),"dispatch/read");
++                require((got[0].id>>31)==(test>=3),"nonfinite flag");
++                if (test>=3) {
++                    uint64_t seed=17;
++                    require(q36_q4_sample_pairs(got,k,.7f,.8f,0,&seed)==-1 && seed==17,
++                            "preserve all-finite session guard");
++                    got[0].id&=0x7fffffffu;
++                }
++                if (!count) continue;
++                require(!memcmp(got,sorted,k*sizeof(*got)),"exact ordered pairs");
++            } else {
++                if (!count) continue;
++                memcpy(got,sorted,k*sizeof(*got));
++            }
++            if (excluded>=0) x[excluded]=-INFINITY;
++            for (int r=0;r<32;r++) {
++                uint64_t a=r,b=r;
++                float min_p=r%2 ? .35f : 0.f;
++                int ref=q36_sample_top_p_min_p(x,n,.7f,k,.8f,min_p,&a,NULL);
++                int compact=q36_q4_sample_pairs(got,k,.7f,.8f,min_p,&b);
++                require(ref==compact && a==b,"fixed-seed token and RNG state");
++            }
++        }
++    }
++    if (gpu) {
++        q36_gpu_tensor_free(input);
++        q36_gpu_tensor_free(output);
++        q36_gpu_cleanup();
++    }
++    free(sorted);
++    free(x);
++    puts(gpu ? "Vulkan pairs and CPU sampling: OK" : "CPU compact sampling only: OK");
++    return 0;
++}
+diff --git a/vulkan/sample_topk.comp b/vulkan/sample_topk.comp
+new file mode 100644
+index 0000000..7c022d1
+--- /dev/null
++++ b/vulkan/sample_topk.comp
+@@ -0,0 +1,62 @@
++#version 460
++// Each pass retains the best k of each 256 candidates. An eliminated
++// candidate already has at least k better peers in its own group.
++layout(local_size_x=128) in;
++layout(binding=0) readonly buffer Input { uint data[]; };
++layout(binding=1) writeonly buffer Output { uvec2 pairs[]; };
++layout(push_constant) uniform Push { uint count, k, first; int excluded; } pc;
++shared uvec2 items[256];
++shared uint invalid;
++const uint bad=0x80000000u, empty=0x7fffffffu;
++
++// Compare integer representations to keep subnormals and signed zeros
++// independent of GPU floating point modes. Keep the original bits for output.
++uint key(uint bits) {
++    if ((bits<<1)==0) return bad;
++    return (bits&bad)!=0 ? ~bits : bits^bad;
++}
++bool better(uvec2 a, uvec2 b) {
++    uint x=key(a.y), y=key(b.y);
++    return x>y || (x==y && a.x<b.x);
++}
++uvec2 load_item(uint i) {
++    const uvec2 padding=uvec2(empty,0xff800000u);
++    if (i>=pc.count) return padding;
++    if (pc.first!=0) {
++        uint bits=data[i];
++        // Preserve the session's all-finite check, including excluded logits.
++        if ((bits&0x7f800000u)==0x7f800000u) {
++            atomicOr(invalid,bad);
++            return padding;
++        }
++        return int(i)==pc.excluded ? padding : uvec2(i,bits);
++    }
++    uint id=data[2*i];
++    if ((id&bad)!=0) atomicOr(invalid,bad);
++    return uvec2(id&~bad,data[2*i+1]);
++}
++void main() {
++    uint lane=gl_LocalInvocationID.x, group=gl_WorkGroupID.x;
++    if (lane==0) invalid=0;
++    barrier();
++    items[lane]=load_item(group*256+lane);
++    items[lane+128]=load_item(group*256+lane+128);
++    barrier();
++    // One invocation owns both endpoints of each comparator.
++    for (uint size=2; size<=256; size*=2) {
++        for (uint step=size/2; step>0; step/=2) {
++            uint i=lane+(lane&~(step-1)), j=i+step;
++            uvec2 a=items[i], b=items[j];
++            if (better(b,a)==((i&size)==0)) {
++                items[i]=b;
++                items[j]=a;
++            }
++            barrier();
++        }
++    }
++    if (lane<pc.k) {
++        uvec2 item=items[lane];
++        if (lane==0) item.x|=invalid;
++        pairs[group*pc.k+lane]=item;
++    }
++}

@@ -1,0 +1,58 @@
+#!/bin/bash
+# Start this in an Orca terminal at the root of your Mac worktree.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")" && pwd)
+peer=${BC250_HOST:-user@192.168.1.100}
+tools=(--tools read,grep,find,ls)
+extra=(--append-system-prompt 'Use the provided tools for repository questions. Call read with the requested path, then wait for a real tool response. Never invent file contents, tool output, or placeholders.')
+mode=${1:-review}
+case "$mode" in
+  review) ;;
+  edit) tools=(--tools read,grep,find,ls,edit,write) ;;
+  chat) tools=(--no-tools); extra=(--no-context-files) ;;
+  tunnel) ;;
+  *) echo "Usage: launch [review|edit|chat|tunnel]"; exit 2 ;;
+esac
+bin="$root/runtime/pi/pi"
+if [[ $mode != tunnel && ! -x $bin ]]; then
+  if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
+      echo "Use a native Apple Silicon terminal. For your own client use launch tunnel."; exit 1
+  fi
+  echo "First use: downloading the official Pi 1.10.0 Apple Silicon binary into this directory."
+  mkdir -p "$root/runtime"
+  archive=$(mktemp "$root/runtime/pi.XXXXXX")
+  trap 'rm -f "$archive"' EXIT
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-darwin-arm64.tar.gz -o "$archive"
+  sum=$(shasum -a 256 "$archive" | awk '{print $1}')
+  [[ $sum == f62b267c3f5a47b5cf2c560f883b599f530be1729e5a33b4df4769e9b32b1f8f ]] || { echo 'Pi checksum mismatch'; exit 1; }
+  tar -xzf "$archive" -C "$root/runtime"
+  rm -f "$archive"
+  trap - EXIT
+  [[ -x $bin ]] || { echo 'Pi binary missing'; exit 1; }
+fi
+# Pin the board's ED25519 key and use a dedicated SSH socket for this session.
+dir=$(mktemp -d /tmp/bc250.XXXXXXXX)
+sock=$dir/ssh
+close_tunnel() {
+  if [[ -S $sock ]]; then ssh -F /dev/null -S "$sock" -O exit "$peer" >/dev/null 2>&1 || true; fi
+  rmdir "$dir" 2>/dev/null || true
+}
+trap close_tunnel EXIT
+trap 'exit 130' INT TERM HUP
+ssh -F /dev/null -M -S "$sock" -fNT -o HostKeyAlias=bc250-local -o "UserKnownHostsFile=$root/known_hosts" \
+    -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+    -o ConnectTimeout=8 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:18081:127.0.0.1:8000 "$peer"
+if ! curl --noproxy '*' --max-time 10 -fsS http://127.0.0.1:18081/v1/models | grep -q 'qwen4-35b-a3b'; then
+  echo 'Check the BC-250 server with ~/board_work/llm/qwen status on the board.' >&2
+  exit 1
+fi
+echo "Qwen4 connected at http://127.0.0.1:18081/v1 via SSH"
+if [[ $mode == tunnel ]]; then
+  echo "Keep this terminal open. Press Ctrl+C to disconnect."
+  while ssh -F /dev/null -S "$sock" -O check "$peer" 2>/dev/null; do sleep 5; done
+else
+  NO_PROXY="localhost,127.0.0.1" no_proxy="localhost,127.0.0.1" "$bin" --offline --no-session --agent-dir "$root/profile" \
+    --model bc250/qwen4-35b-a3b --thinking off --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-approve "${tools[@]}" "${extra[@]}"
+fi

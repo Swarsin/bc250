@@ -1,0 +1,7 @@
+{
+  "defaultProvider": "bc250",
+  "defaultModel": "qwen4-35b-a3b",
+  "defaultThinkingLevel": "off",
+  "compaction": {"enabled": true, "reserveTokens": 4096, "keepRecentTokens": 5500},
+  "branchSummary": {"reserveTokens": 3072}
+}

@@ -1,0 +1,1 @@
+{"variant": "stock", "mode": "mtp", "ctx": 65536, "chunk": 512, "threads": 8, "ctk": "q8_0", "ctv": "q4_0", "kv_disk_mb": 0, "engram_cache_mb": 64}

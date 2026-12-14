@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Daily Qwen4 control. Defaults come from profile.json; limits from limits.json.
+#   qwen start [stock|huihui] [mtp|plain] [serve.py flags...]   e.g. qwen start stock mtp --ctx 65536
+#   qwen switch stock|huihui [mtp|plain] [serve.py flags...]    stop the active server, start another
+#   qwen status | qwen chat [prompt] | qwen stop
+# QWEN_DRY_RUN=1 prints the service commands instead of running them (used by tests/).
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+unit=bc250-qwen4
+dry=${QWEN_DRY_RUN:-}
+
+run() { if [[ -n $dry ]]; then echo "would run: $*"; else "$@"; fi; }
+
+stop_server() {
+    if [[ -n $dry ]]; then echo "would stop $unit"; return 0; fi
+    if systemctl --user is-active --quiet "$unit"; then
+        echo "Stopping $unit (it saves the live conversation to the disk KV cache if enabled)"
+        systemctl --user stop "$unit"
+        sleep 1
+    fi
+}
+
+start_server() {
+    local variant=${1:-} mode=${2:-}
+    if [[ -n $variant && $variant != -* ]]; then shift; else variant=$(python3 -c 'import json;print(json.load(open("profile.json"))["variant"])'); fi
+    if [[ -n ${1:-} && ${1:-} != -* ]]; then mode=$1; shift; else mode=$(python3 -c 'import json;print(json.load(open("profile.json"))["mode"])'); fi
+    [[ $variant == stock || $variant == huihui ]] || { echo "Choose stock or huihui" >&2; exit 1; }
+    [[ $mode == mtp || $mode == plain ]] || { echo "Choose mtp or plain" >&2; exit 1; }
+    if [[ -n $dry ]]; then
+        echo "would run: ./run-local --variant $variant --mode $mode $*"
+        return 0
+    fi
+    if systemctl --user is-active --quiet "$unit"; then
+        echo 'A server is already running. Use qwen status, or qwen switch to change variant.'
+        return 0
+    fi
+    python3 -B gpu-check.py check >/dev/null || {
+        echo "Pre-start check failed. If the governor ceiling changed after a reboot, restore the approved one:" >&2
+        echo "  cyan-skillfish-performance-mode --range 1000 $(python3 -c 'import json;print(json.load(open("limits.json"))["gpu_ceiling_mhz"])')" >&2
+        exit 1; }
+    ./run-local --variant "$variant" --mode "$mode" "$@"
+    for i in {1..120}; do
+        if curl -fsS --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null 2>&1; then
+            echo "Qwen4 ($variant, $mode) ready on http://127.0.0.1:8000/v1"
+            return 0
+        fi
+        systemctl --user is-active --quiet "$unit" || break
+        sleep 1
+    done
+    journalctl --user -u "$unit" -n 15 --no-pager
+    exit 1
+}
+
+case ${1:-chat} in
+  status)
+    exec python3 -B status ;;
+  stop)
+    stop_server ;;
+  start)
+    shift
+    start_server "$@" ;;
+  switch)
+    shift
+    [[ ${1:-} == stock || ${1:-} == huihui ]] || { echo "Usage: qwen switch stock|huihui [mtp|plain] [flags]" >&2; exit 2; }
+    stop_server
+    start_server "$@" ;;
+  chat) if (( $# )); then shift; fi
+    exec python3 -B chat.py "$@" ;;
+  *) echo "Usage: qwen start [stock|huihui] [mtp|plain] [flags] | switch stock|huihui [mtp|plain] [flags] | chat [prompt] | status | stop" >&2; exit 2 ;;
+esac

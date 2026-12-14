@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.spv
+*.gguf
+*.gguf_file
+*.img
+*.zst
+*.log
+*.csv
+*.jsonl
+known_hosts
+.DS_Store
+runtime/
+kv-cache/
+runs/

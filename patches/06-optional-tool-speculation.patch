@@ -1,0 +1,64 @@
+diff --git a/q36_server.c b/q36_server.c
+index b2d4e65..5ab7d05 100644
+--- a/q36_server.c
++++ b/q36_server.c
+@@ -6348,6 +6348,15 @@ static void server_inference_unlock(server *s) {
+     pthread_mutex_unlock(&s->inference_mu);
+ }
+ 
++static bool server_qwen_tool_boundary(void *ud, int token) {
++    q36_engine *e = (q36_engine *)ud;
++    size_t len = 0;
++    char *piece = q36_token_text(e, token, &len);
++    bool hit = piece && (memchr(piece, '<', len) != NULL || memchr(piece, '>', len) != NULL);
++    free(piece);
++    return hit;
++}
++
+ static bool server_encode_image(server *s, const server_image_input *input,
+                                 q36_vision_embedding *out,
+                                 char *err, size_t errlen) {
+@@ -9430,22 +9439,33 @@ static void generate_job(server *s, server_slot *slot, job *j) {
+         int ntok = 0;
+         const int block_start = q36_session_pos(slot->session);
+         /* Tool parsing can stop or change sampling inside a draft block.
+-         * Rewinding that block otherwise rebuilds the entire recurrent state. */
++         * On Qwen4, greedy tool calls never switch sampling mid-block, and
++         * boundary checks keep <tool_call> tags on single-token steps so we
++         * avoid expensive recurrent-state rewinds. */
++        bool tool_spec_ok = !j->req.has_tools ||
++            (!inkling && !j->req.repeated_inkling_call &&
++             (payload_temperature <= 0.0f ||
++              thinking.inside ||
++              !qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode)));
+         if (!multimodal && !s->batched_mode && excluded_token < 0 &&
+-            !j->req.has_tools &&
++            tool_spec_ok &&
+             (temperature <= 0.0f || s->mtp_opportunistic) &&
+             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
+             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
+             getenv("Q36_MTP_SPEC_DISABLE") == NULL)
+         {
+-            ntok = q36_session_eval_speculative_argmax(slot->session,
+-                                                       token,
+-                                                       max_tokens - completion,
+-                                                       q36_token_eos(s->engine),
+-                                                       toks,
+-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
+-                                                       err,
+-                                                       sizeof(err));
++            bool need_tool_boundary = j->req.has_tools && (payload_temperature > 0.0f || thinking.inside);
++            ntok = need_tool_boundary ?
++                q36_session_eval_speculative_argmax_with_boundary(
++                    slot->session, token, max_tokens - completion,
++                    q36_token_eos(s->engine), toks,
++                    (int)(sizeof(toks) / sizeof(toks[0])),
++                    server_qwen_tool_boundary, s->engine, err, sizeof(err)) :
++                q36_session_eval_speculative_argmax(
++                    slot->session, token, max_tokens - completion,
++                    q36_token_eos(s->engine), toks,
++                    (int)(sizeof(toks) / sizeof(toks[0])),
++                    err, sizeof(err));
+             if (ntok < 0) {
+                 finish = "error";
+                 break;

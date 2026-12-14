@@ -1,0 +1,323 @@
+diff --git a/q36.c b/q36.c
+index 59c669e..fda6f73 100644
+--- a/q36.c
++++ b/q36.c
+@@ -6178,7 +6178,8 @@ static bool q36_metal_q5_output_cache_candidate(const q36_engine *e,
+ 
+ static bool q36_vulkan_prewarm_skip_tensor(const q36_engine *e, const q36_tensor *t) {
+     bool host_embed=t==e->weights.token_embd && (e->variant!=Q36_VARIANT_QWEN4_35B ||
+-        (e->backend==Q36_BACKEND_VULKAN && e->routed_quant_bits==2 &&
++        (e->backend==Q36_BACKEND_VULKAN &&
++         (e->routed_quant_bits<=3 || t->type==Q36_TENSOR_BF16) &&
+          (e->model.ngram.type==Q36_TENSOR_Q8_0 || e->model.ngram.type==Q36_TENSOR_IQ4_NL) &&
+          !q36_dist_enabled(&e->distributed)));
+     if (t==e->weights.token_embd && t->type==Q36_TENSOR_Q5_K &&
+@@ -6261,7 +6262,8 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
+             (t->dim[1]==128 || t->dim[1]==512) && q36_gpu_inkling_tiled(0)) return true;
+         if (!e->ssd_streaming && t->ndim==2 && t->dim[1]%8==0 && q36_gpu_qwen4_k_shape(t->type,t->dim[0])>=0)
+             return true;
+-        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==22))
++        if (!e->ssd_streaming && t->ndim==3 &&
++            (t->type==16 || t->type==17 || t->type==18 || t->type==19 || t->type==21 || t->type==22))
+             return q36_gpu_inkling_tiled(0);
+     }
+     return ink_vk_pack_weight(e,t);
+diff --git a/q36_qwen4.inc b/q36_qwen4.inc
+index 074bfef..ab36cd8 100644
+--- a/q36_qwen4.inc
++++ b/q36_qwen4.inc
+@@ -296,7 +296,7 @@ static void q36_q4_ple(const q36_model *m, const q36_layer_weights *l,
+     const bool fused = g_q36_shape.variant == Q36_VARIANT_QWEN4_35B;
+     float *cw_f16 = NULL;
+     const float *cw;
+-    if (l->ple_conv->type == Q36_TENSOR_F16) {
++    if (l->ple_conv->type == Q36_TENSOR_F16 || l->ple_conv->type == Q36_TENSOR_BF16) {
+         cw_f16 = xmalloc((size_t)hc_dim * 4u * sizeof(float));
+         for (uint32_t c = 0; c < hc_dim; c++) q36_q4_row(m, l->ple_conv, c, cw_f16 + (uint64_t)c * 4u);
+         cw = cw_f16;
+diff --git a/q36_qwen4_gpu.inc b/q36_qwen4_gpu.inc
+index 36d3a6b..cde7251 100644
+--- a/q36_qwen4_gpu.inc
++++ b/q36_qwen4_gpu.inc
+@@ -25,7 +25,7 @@ typedef struct {
+ typedef struct {
+     q36_gpu_tensor *v[Q4_NBUF], *base[Q4_NBUF], *row[Q36_GPU_QWEN4_BATCH_MAX][Q4_NBUF];
+     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
+-    q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
++    q36_gpu_tensor *ple_hist, *ple_conv_f32, *scores, *weight, *rope_positions;
+     q36_gpu_tensor *prompt_k, *prompt_v;
+     struct q36_q4_ple_prefetch *ple_prefetch;
+     struct q36_q4_ple_reader *ple_reader;
+@@ -154,6 +154,23 @@ static bool q36_q4_gpu_op(q36_q4_gpu *g, uint32_t op, uint32_t n, uint32_t group
+ static bool q36_q4_gpu_weight(q36_q4_gpu *g, const q36_model *m, const q36_tensor *t) {
+     if (!t || t->elements * sizeof(float) > q36_gpu_tensor_bytes(g->v[Q4_W])) return false;
+     if (g->resident) {
++        if (t->type == Q36_TENSOR_BF16) {
++            if (!g->ple_conv_f32) {
++                g->ple_conv_f32 = q36_gpu_tensor_alloc_uninitialized(t->elements * sizeof(float));
++                if (!g->ple_conv_f32) return false;
++                float *w = xmalloc(t->elements * sizeof(float));
++                bool ok = q36_dequantize_row_from_ptr(t->type, m->map + t->abs_offset, w, t->elements) &&
++                          q36_gpu_tensor_write(g->ple_conv_f32, 0, w, t->elements * sizeof(float));
++                free(w);
++                if (!ok) {
++                    q36_gpu_tensor_free(g->ple_conv_f32);
++                    g->ple_conv_f32 = NULL;
++                    return false;
++                }
++            }
++            g->weight = g->ple_conv_f32;
++            return true;
++        }
+         g->weight = q36_gpu_cached_tensor(m->map,m->size,t->abs_offset,t->bytes);
+         return g->weight != NULL;
+     }
+@@ -794,7 +811,7 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
+         q36_gpu_tensor_free(g->state[i]); q36_gpu_tensor_free(g->hist[i]);
+         q36_gpu_tensor_free(g->k[i]); q36_gpu_tensor_free(g->value[i]); q36_gpu_tensor_free(g->index[i]);
+     }
+-    q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
++    q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->ple_conv_f32); q36_gpu_tensor_free(g->scores);
+     q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
+     q36_gpu_tensor_free(g->rope_positions);
+     for (uint32_t i=0; i<Q36_N_LAYER; i++) {
+@@ -826,7 +843,7 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
+     g->resident = q36_q4_resident(e);
+     bool q8_engram=e->model.ngram.type==Q36_TENSOR_Q8_0;
+     bool iq4_engram=e->model.ngram.type==Q36_TENSOR_IQ4_NL;
+-    bool quality=g->qwen4 && g->resident && e->routed_quant_bits==2 &&
++    bool quality=g->qwen4 && g->resident && e->routed_quant_bits<=3 &&
+         (q8_engram || iq4_engram) && !q36_dist_enabled(&e->distributed);
+     g->prompt_kv=quality && g->cache.v==Q36_KV_CACHE_Q4_0 && g->cache.k!=Q36_KV_CACHE_F16;
+     q36_kv_cache_type ffn_cache=q8_engram ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q8_0;
+diff --git a/q36_qwen4_model.inc b/q36_qwen4_model.inc
+index 3250ef1..8c4fe68 100644
+--- a/q36_qwen4_model.inc
++++ b/q36_qwen4_model.inc
+@@ -269,7 +269,8 @@ static void q36_q4_bind(q36_weights *w, q36_model *m, q36_q4_mtp_weights *mtp) {
+             q36_q4_expect(l->ple_key,2,E,hc,0); q36_q4_expect(l->ple_value,2,E,E,0);
+             q36_q4_plain(l->ple_norm_key,hc); q36_q4_plain(l->ple_norm_query,hc); q36_q4_plain(l->ple_norm_conv,hc);
+             q36_q4_expect(l->ple_conv,2,4,hc,0);
+-            if (l->ple_conv->type != Q36_TENSOR_F16 && l->ple_conv->type != Q36_TENSOR_F32)
++            if (l->ple_conv->type != Q36_TENSOR_F16 && l->ple_conv->type != Q36_TENSOR_F32 &&
++                l->ple_conv->type != Q36_TENSOR_BF16)
+                 q36_die("unsupported qwen4exp PLE convolution type");
+         }
+         if (draft) {
+diff --git a/q36_vulkan.c b/q36_vulkan.c
+index 1cea2e6..1c8cb74 100644
+--- a/q36_vulkan.c
++++ b/q36_vulkan.c
+@@ -195,7 +195,7 @@ typedef struct {
+     q36_vk_kernel flash_iq4_nl_tile, stream_q8_tile[2];
+     q36_vk_kernel qwen4_k_pair_i16[3], qwen4_k_tile_pair[3], qwen4_k_tile_q6[2], qwen4_k_verify[5], qwen4_mtp_down;
+     q36_vk_kernel qwen4_hc_precise_quant, qwen4_hc_precise_up, hc_batch_quant, hc_batch_projection;
+-    q36_vk_kernel qwen4_iq_raw[2][4], qwen4_iq_tile[2][4][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
++    q36_vk_kernel qwen4_iq_raw[2][4], qwen4_iq_tile[2][4][3], qwen4_iq13[2][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
+     q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][4], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_wide, qwen4_q8_pair, qwen4_q8_shortlist, qwen4_shared_q8[2], qwen4_shared_q8_pair, qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][9];
+     q36_gpu_tensor *stream_weight, *stream_input, *flash_batch_input, *flash_batch_output;
+     uint64_t stream_weight_used;
+@@ -2371,6 +2371,7 @@ static unsigned q36_vk_ink_block_bytes(unsigned type) {
+     case 21: return 110;
+     case 22: return 82;
+     case 23: return 136;
++    case 29: return 56;
+     case 40: return 36;
+     default: return 0;
+     }
+@@ -2554,7 +2555,7 @@ static q36_gpu_tensor *q36_vk_weight_load_unlocked(const void *source,uint64_t b
+         q36_vk_tensor_free_unlocked(tensor);
+         return NULL;
+     }
+-    tensor->interleaved_rows=panel || (blocks && ((type>=12 && type<=14) || type==16 || type==17 || type==18 || type==22));
++    tensor->interleaved_rows=panel || (blocks && ((type>=12 && type<=14) || type==16 || type==17 || type==18 || type==19 || type==21 || type==22));
+     tensor->qwen4_q8_packed=blocks && type==8;
+     q36_vk_weight_upload_bytes += tensor->bytes;
+     w->source = source;
+@@ -4075,6 +4076,12 @@ int q36_gpu_init(void) {
+             raw->path="vulkan/quant_matvec_fma.spv";
+             raw->tokens+=6*Q36_VK_INK_ALT_WEIGHT;
+         }
++        const unsigned iq13_types[3]={19,21,29};
++        for (unsigned down=0;down<2;down++) for (unsigned i=0;i<3;i++) {
++            q36_vk_kernel *k=&q36_vk.qwen4_iq13[down][i];
++            *k=Q36_VK_KERNEL("vulkan/quant_matvec_fma.spv",5,16,4);
++            k->tokens=64*(down ? 512 : 2048)+iq13_types[i];
++        }
+         const unsigned width[]={256,2048,2048,2048,4096}, type[]={12,12,13,14,14};
+         for (unsigned packed=0;packed<2;packed++) for (unsigned i=0;i<5;i++) {
+             q36_vk_kernel *mv=&q36_vk.qwen4_k[packed][i], *mm=&q36_vk.qwen4_k_tile[packed][i];
+@@ -4578,6 +4585,7 @@ void q36_gpu_cleanup(void) {
+         for (unsigned t=0;t<3;t++) q36_vk_kernel_destroy(&q36_vk.qwen4_iq_tile[i][j][t]);
+         q36_vk_kernel_destroy(&q36_vk.qwen4_iq_raw[i][j]);
+     }
++    for (unsigned i=0;i<2;i++) for (unsigned j=0;j<3;j++) q36_vk_kernel_destroy(&q36_vk.qwen4_iq13[i][j]);
+     for (unsigned packed=0;packed<2;packed++) for (unsigned i=0;i<5;i++) {
+         q36_vk_kernel_destroy(&q36_vk.qwen4_k[packed][i]);
+         q36_vk_kernel_destroy(&q36_vk.qwen4_k_tile[packed][i]);
+@@ -7362,6 +7370,25 @@ static int q36_vk_qwen4_raw_expert_shape(unsigned type,unsigned width) {
+     return -1;
+ }
+ 
++static bool q36_vk_qwen4_is_iq2(unsigned type) {
++    return type==16 || type==17 || type==18 || type==22;
++}
++
++static bool q36_vk_qwen4_is_iq13(unsigned type) {
++    return type==19 || type==21 || type==29;
++}
++
++static int q36_vk_qwen4_iq13_expert(const q36_gpu_tensor *w,const q36_gpu_tensor *x,
++        const q36_gpu_tensor *out,const q36_gpu_tensor *ids,unsigned type,unsigned width,
++        unsigned rows,unsigned stride,unsigned route,unsigned tokens) {
++    q36_gpu_tensor *tables=q36_vk_iq_tables_unlocked();
++    const q36_gpu_tensor *b[5]={w,x,out,tables,ids};
++    uint32_t p[4]={width,rows,stride,route|4u};
++    unsigned idx=type==19 ? 0 : type==21 ? 1 : 2;
++    return tables && q36_vk_run_unlocked("qwen4_iq13_expert",&q36_vk.qwen4_iq13[width==512][idx],
++                                         b,p,16,rows/8,8,tokens);
++}
++
+ static int q36_vk_qwen4_packed_expert(const q36_gpu_tensor *w,const q36_gpu_tensor *x,
+         const q36_gpu_tensor *out,const q36_gpu_tensor *ids,unsigned type,unsigned width,
+         unsigned rows,unsigned stride,unsigned route,unsigned tokens,unsigned tiles) {
+@@ -8232,8 +8259,11 @@ bool q36_gpu_qwen4_experts_supported(uint32_t gate, uint32_t up, uint32_t down,
+     bool qwen4=width==2048;
+     const uint32_t inputs[]={gate,up};
+     for (unsigned i=0;i<2;i++)
+-        if (inputs[i]!=16 && inputs[i]!=22 && !(qwen4 && inputs[i]==17)) return false;
+-    return qwen4 ? (down==17 || down==22 || down==18) : (width==2560 && (down==42 || down==20));
++        if (inputs[i]!=16 && inputs[i]!=22 &&
++            !(qwen4 && (inputs[i]==17 || (q36_vk.ink_tiled && (inputs[i]==18 || q36_vk_qwen4_is_iq13(inputs[i]))))))
++            return false;
++    return qwen4 ? (down==17 || down==22 || down==18 || (q36_vk.ink_tiled && (down==16 || q36_vk_qwen4_is_iq13(down))))
++                 : (width==2560 && (down==42 || down==20));
+ }
+ 
+ int q36_gpu_qwen4_experts(q36_gpu_tensor *const t[7], const void *map,
+@@ -8313,31 +8343,41 @@ int q36_gpu_qwen4_experts(q36_gpu_tensor *const t[7], const void *map,
+         pthread_mutex_unlock(&q36_vk_mu);
+         return ok;
+     }
+-    bool packed=qwen4 && weights[0]->interleaved_rows;
++    bool q4_iq=qwen4 && q36_vk.ink_tiled &&
++        (q36_vk_qwen4_is_iq2(types[0]) ? weights[0]->interleaved_rows : q36_vk_qwen4_is_iq13(types[0])) &&
++        (q36_vk_qwen4_is_iq2(types[1]) ? weights[1]->interleaved_rows : q36_vk_qwen4_is_iq13(types[1])) &&
++        (q36_vk_qwen4_is_iq2(types[2]) ? weights[2]->interleaved_rows : q36_vk_qwen4_is_iq13(types[2]));
++    bool gu_can_tile=q4_iq && q36_vk_qwen4_is_iq2(types[0]) && q36_vk_qwen4_is_iq2(types[1]);
++    bool dn_can_tile=q4_iq && q36_vk_qwen4_is_iq2(types[2]);
+     unsigned paths=q36_vk_qwen4_expert_paths(tokens);
+-    uint32_t tile_count=packed && tokens>=16 && q36_gpu_inkling_int16() ? q36_vk_moe_tile_bound(8*tokens,256,paths) : 0;
++    uint32_t tile_count=(gu_can_tile || dn_can_tile) && tokens>=16 && q36_gpu_inkling_int16() ? q36_vk_moe_tile_bound(8*tokens,256,paths) : 0;
+     /* The gate/up panel borrows the future down output. The down panel
+      * borrows the consumed SiLU output. Leave the schedule past the down
+      * outputs in the last row, clear of the compact router IDs. */
+     uint64_t panel_bytes=(uint64_t)tile_count*paths*129*sizeof(uint32_t);
+     uint64_t tile_offset=t[0]->bytes>=65536 ? t[0]->bytes-65536 : 0;
+     if (panel_bytes*(width/256)>tile_offset || panel_bytes*(hidden/256)>t[3]->bytes) tile_count=0;
++    uint32_t gu_tiles=gu_can_tile ? tile_count : 0;
++    uint32_t dn_tiles=dn_can_tile ? tile_count : 0;
+     q36_gpu_tensor tiles={.owner=t[0],.offset=tile_offset,.bytes=(uint64_t)tile_count*(paths+1)*4};
+-    const q36_gpu_tensor *schedule=tile_count ? &tiles : t[5];
+     if (tile_count) {
+         const q36_gpu_tensor *plan[3]={t[5],&tiles,&tiles};
+         uint32_t p[5]={8*tokens,256,0,paths,tile_count};
+         ok=q36_vk_run_unlocked("moe_tiles",&q36_vk.qwen4_moe_tiles,plan,p,20,1,1,1) &&
+-           q36_vk_qwen4_expert_panel(t[0],t[6],schedule,width/256,tile_count,paths,false);
++           (!gu_tiles || q36_vk_qwen4_expert_panel(t[0],t[6],&tiles,width/256,gu_tiles,paths,false));
+     }
+-    if (packed) {
++    if (q4_iq) {
+         for (unsigned i=0;ok && i<2;i++) {
+             unsigned stride=width/256*q36_vk_ink_block_bytes(types[i]);
+-            ok=weights[i]->interleaved_rows && q36_vk_qwen4_packed_expert(weights[i],tile_count ? t[0] : t[6],t[1+i],schedule,
+-                                                     types[i],width,hidden,stride,1,tokens,tile_count);
++            if (q36_vk_qwen4_is_iq13(types[i]))
++                ok=(types[i]==29 || weights[i]->interleaved_rows) &&
++                   q36_vk_qwen4_iq13_expert(weights[i],t[6],t[1+i],t[5],types[i],width,hidden,stride,1,tokens);
++            else
++                ok=weights[i]->interleaved_rows && q36_vk_qwen4_packed_expert(weights[i],gu_tiles ? t[0] : t[6],t[1+i],gu_tiles ? &tiles : t[5],
++                                                         types[i],width,hidden,stride,1,tokens,gu_tiles);
+         }
+     }
+-    bool paired=!packed && qwen4 && types[0]==types[1] && q36_vk.subgroup_size==64;
++    bool paired=!q4_iq && qwen4 && types[0]==types[1] && q36_vk.subgroup_size==64;
+     if (paired) {
+         uint32_t type=types[0], blocks=width/256, stride=blocks*(type==16 ? 66 : type==17 ? 74 : 82);
+         struct { uint32_t rows,blocks,stride,type; float scale; } p={hidden,blocks,stride,type,1};
+@@ -8345,7 +8385,7 @@ int q36_gpu_qwen4_experts(q36_gpu_tensor *const t[7], const void *map,
+         ok=b[3] && q36_vk_run_unlocked("qwen4_gate_up",&q36_vk.qwen4_gate_up[type==22 ? 2 : type-16],
+                                        b,&p,sizeof(p),hidden/4,routes,tokens);
+     }
+-    for (uint32_t i = 0; !packed && !paired && ok && i < 2; i++) {
++    for (uint32_t i = 0; !q4_iq && !paired && ok && i < 2; i++) {
+         const q36_gpu_tensor *b[5] = {weights[i],t[6],t[1+i],q36_vk_iq_tables_unlocked(),t[5]};
+         struct { uint32_t rows,blocks,stride,type; float scale; } p = {hidden,width/256,(types[i]==16 ? 66 : types[i]==17 ? 74 : 82)*(width/256),types[i],1};
+         ok=b[3] && q36_vk_run_unlocked("flash_gate_up",&q36_vk.flash_iq2[types[i]==22],b,&p,20,hidden/4,routes,tokens);
+@@ -8374,11 +8414,16 @@ int q36_gpu_qwen4_experts(q36_gpu_tensor *const t[7], const void *map,
+                 return 0;
+             }
+         }
+-        if (packed) {
+-            ok=weights[2]->interleaved_rows &&
+-               (!tile_count || q36_vk_qwen4_expert_panel(t[3],t[4],schedule,blocks,tile_count,paths,true)) &&
+-               q36_vk_qwen4_packed_expert(weights[2],tile_count ? t[3] : t[4],t[0],schedule,types[2],
+-                                  hidden,width,blocks*q36_vk_ink_block_bytes(types[2]),2,tokens,tile_count);
++        if (q4_iq) {
++            unsigned stride=blocks*q36_vk_ink_block_bytes(types[2]);
++            if (q36_vk_qwen4_is_iq13(types[2]))
++                ok=(types[2]==29 || weights[2]->interleaved_rows) &&
++                   q36_vk_qwen4_iq13_expert(weights[2],t[4],t[0],t[5],types[2],hidden,width,stride,2,tokens);
++            else
++                ok=weights[2]->interleaved_rows &&
++                   (!dn_tiles || q36_vk_qwen4_expert_panel(t[3],t[4],&tiles,blocks,dn_tiles,paths,true)) &&
++                   q36_vk_qwen4_packed_expert(weights[2],dn_tiles ? t[3] : t[4],t[0],dn_tiles ? &tiles : t[5],types[2],
++                                      hidden,width,stride,2,tokens,dn_tiles);
+             pthread_mutex_unlock(&q36_vk_mu);
+             return ok;
+         }
+diff --git a/vulkan/quant_matvec.comp b/vulkan/quant_matvec.comp
+index 6862ff9..7a5e2a7 100644
+--- a/vulkan/quant_matvec.comp
++++ b/vulkan/quant_matvec.comp
+@@ -315,6 +315,31 @@ float iq13_row(uint row,uint lane,out float offset) {
+     }
+     return sum;
+ }
++float iq1m_row(uint row,uint lane) {
++    float sum=0;
++    uint sub=lane/2, h=lane/4;
++    for (uint b=0;b<WIDTH/256;b++) {
++        uint off=row*p.stride+b*56, xb=b*74;
++        uint sc0=halfword(off+48), sc1=halfword(off+50), sc2=halfword(off+52), sc3=halfword(off+54);
++        uint dh=(sc0>>12)|((sc1>>8)&0x00f0u)|((sc2>>4)&0x0f00u)|(sc3&0xf000u);
++        float d=unpackHalf2x16(dh).x*uintBitsToFloat(x[xbase+xb]);
++        int acc=0, delta=0;
++        [[unroll]] for (uint g=0;g<8;g++) {
++            uint qh=byte_at(off+32+2*g+h);
++            uint hi=(sub&1u)!=0 ? qh<<4 : qh<<8;
++            uint entry=byte_at(off+4*g+sub)|(hi&0x700u);
++            int grid=int(tables[3360+2*entry+(lane&1u)]);
++            uint scw=g<2 ? sc0 : g<4 ? sc1 : g<6 ? sc2 : sc3;
++            int scale=int(2u*((scw>>(6u*(g&1u)+3u*h))&7u)+1u);
++            uint xw=x[xbase+xb+2+8*g+lane];
++            acc+=scale*dot4(grid,xw);
++            int qsum=dot4(0x01010101,xw);
++            delta+=((qh&((sub&1u)!=0 ? 0x80u : 0x08u))!=0 ? -scale : scale)*qsum;
++        }
++        sum=ink_fma(d,float(acc)+0.125*float(delta),sum);
++    }
++    return sum;
++}
+ int q2_weight(uint off) {
+     uint c=byte_at(off), v=(c|(c<<12))&0x000f000fu;
+     v=(v|(v<<6))&0x03030303u;
+@@ -2202,6 +2227,8 @@ void main() {
+         sum=iq_row(row,j);
+     } else if (row<p.rows && iq13) {
+         sum=iq13_row(row,j,minimum);
++    } else if (row<p.rows && TYPE==29) {
++        sum=iq1m_row(row,j);
+     } else if (row<p.rows && (TYPE==20 || TYPE==42)) {
+         sum=down_row(row,j);
+     } else if (row<p.rows && ((TYPE>=12 && TYPE<=14) || TYPE==23)) {

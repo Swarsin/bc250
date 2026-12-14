@@ -1,0 +1,426 @@
+diff --git a/q36.c b/q36.c
+index fda6f73..bc49363 100644
+--- a/q36.c
++++ b/q36.c
+@@ -660,6 +660,9 @@ struct q36_engine {
+     bool vision_ready;
+     bool gsq_rco;
+     q36_variant variant;
++    /* Lazily computed Qwen4 checkpoint weight key; valid only for this map. */
++    const uint8_t *q4_payload_key_map;
++    uint64_t q4_payload_key;
+ };
+ 
+ struct q36_session {
+@@ -874,6 +877,7 @@ enum {
+     Q36_PAYLOAD_VERSION_INK_BATCHES = 5,
+     Q36_PAYLOAD_VERSION_INK_VULKAN = 6,
+     Q36_PAYLOAD_VERSION_INK_STATE = 7,
++    Q36_PAYLOAD_VERSION_QWEN4_VULKAN = 8,
+     Q36_PAYLOAD_U32_FIELDS = 14,
+     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
+ };
+@@ -11798,6 +11802,8 @@ static bool q36_gpu_prepare_model_weights(q36_engine *e) {
+ }
+ #endif
+ 
++static uint64_t q36_q4_payload_model_key(const q36_engine *e);
++
+ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
+     q36_engine *e;
+     if (!out || !opt || !opt->model_path || !opt->model_path[0]) return 1;
+@@ -12170,6 +12176,12 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
+             return 1;
+         }
+     }
++#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
++    /* Every disk checkpoint save and load compares this key; computing it while the model opens
++     * keeps its sample reads out of the first save or restore. */
++    if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_VULKAN)
++        (void)q36_q4_payload_model_key(e);
++#endif
+     *out = e;
+     return 0;
+ }
+@@ -14842,6 +14854,290 @@ bool q36_session_enable_inkling_disk_cache(q36_session *s) {
+     return false;
+ }
+ 
++/* A Qwen4 checkpoint holds GPU recurrent, KV and logits state that only makes
++ * sense for the exact weights that produced it.  Stock and Huihui UD-IQ2_XXS
++ * have the same file size, GGUF header, layer-0 gate and output bytes;
++ * abliteration only edits tensors such as ffn_down_exps.  So the key covers the
++ * whole header and tensor-info region plus 4 KiB at the start and middle of
++ * every tensor.  That is several MiB of mmap reads, so it is computed once per
++ * mapping and cached on the engine. */
++static uint64_t q36_q4_fnv1a(uint64_t h, const void *data, size_t n) {
++    const uint8_t *p = (const uint8_t *)data;
++    for (size_t i = 0; i < n; i++) {
++        h ^= p[i];
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++/* fd >= 0 reads through the model file; otherwise (unit tests) the mapping is hashed directly.
++ * Both routes feed the same bytes to the same streaming hash. */
++static uint64_t q36_q4_hash_span(uint64_t h, const q36_model *m, int fd, uint64_t off, uint64_t len) {
++    if (off >= m->size) return h;
++    if (len > m->size - off) len = m->size - off;
++    uint8_t buf[64 * 1024];
++    while (fd >= 0 && len) {
++        size_t n = len < sizeof(buf) ? (size_t)len : sizeof(buf);
++        ssize_t got = pread(fd, buf, n, (off_t)off);
++        if (got <= 0) break;
++        h = q36_q4_fnv1a(h, buf, (size_t)got);
++        off += (uint64_t)got;
++        len -= (uint64_t)got;
++    }
++    return len ? q36_q4_fnv1a(h, m->map + off, (size_t)len) : h;
++}
++
++static uint64_t q36_q4_payload_model_key(const q36_engine *e) {
++    const q36_model *m = &e->model;
++    if (e->q4_payload_key && e->q4_payload_key_map == m->map) return e->q4_payload_key;
++    uint64_t h = 14695981039346656037ull;
++    uint64_t meta[4] = {m->size, m->n_tensors, m->ngram.bytes, m->ngram.type};
++    h = q36_q4_fnv1a(h, meta, sizeof(meta));
++    if (m->map && m->size) {
++        /* Faulting ~1,800 scattered pages through the weights mapping pulls 256 KiB of readahead
++         * each (about 2 s on the BC-250 NVMe). A private open file description marked RANDOM reads
++         * just the samples, without changing readahead for the mapping or SSD streaming. */
++        int fd = -1;
++        if (m->fd > 0) {
++            char proc[64];
++            snprintf(proc, sizeof(proc), "/proc/self/fd/%d", m->fd);
++            fd = open(proc, O_RDONLY | O_CLOEXEC);
++            if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
++        }
++        uint64_t header = m->tensor_data_pos ? m->tensor_data_pos : 4096;
++        h = q36_q4_hash_span(h, m, fd, 0, header);
++        for (uint64_t i = 0; m->tensors && i < m->n_tensors; i++) {
++            const q36_tensor *t = &m->tensors[i];
++            uint64_t shape[3] = {t->abs_offset, t->bytes, t->type};
++            h = q36_q4_fnv1a(h, shape, sizeof(shape));
++            uint64_t sample = t->bytes < 4096 ? t->bytes : 4096;
++            h = q36_q4_hash_span(h, m, fd, t->abs_offset, sample);
++            h = q36_q4_hash_span(h, m, fd, t->abs_offset + t->bytes / 2, sample);
++        }
++        if (fd >= 0) close(fd);
++    }
++    if (!h) h = 1;  /* zero means "not computed yet" */
++    q36_engine *mut = (q36_engine *)e;
++    mut->q4_payload_key_map = m->map;
++    mut->q4_payload_key = h;
++    return h;
++}
++
++#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
++typedef struct {
++    uint64_t model_key;
++    uint32_t cache_k;
++    uint32_t cache_v;
++    uint32_t cache_aligned;
++    uint32_t cache_index;
++    uint32_t has_mtp;
++    uint32_t mtp_cached;
++    uint32_t has_logits;
++    uint32_t gpu_top2_valid;
++    int32_t  gpu_top2[2];
++    int32_t  ple_prev[3];
++    uint32_t reserved;
++} q36_q4_disk_header;
++
++static bool q36_q4_payload_eligible(const q36_session *s) {
++    if (!s || s->dist || s->vision_state || !s->engine ||
++        s->engine->backend != Q36_BACKEND_VULKAN ||
++        !q36_variant_is_qwen4(s->engine->variant) ||
++        s->checkpoint.len <= 0)
++        return false;
++    const q36_q4_state *st = s->runtime;
++    const q36_q4_gpu *g = st ? st->gpu : NULL;
++    return g && g->first == 0 && g->last + 1 == Q36_N_LAYER && !g->rope_positions;
++}
++
++static uint64_t q36_q4_payload_state_bytes(const q36_q4_gpu *g, uint32_t rows,
++                                           bool has_mtp, uint32_t mtp_cached) {
++    uint64_t k_row = q36_kv_cache_row_bytes(g->cache.k, 512);
++    uint64_t v_row = q36_kv_cache_row_bytes(g->cache.v, 512);
++    uint64_t idx_row = 128ull * sizeof(float);
++    uint64_t idx_rows = g->cache_index ? q36_q4_index_rows(rows) : rows;
++    uint64_t bytes = (uint64_t)rows * sizeof(int32_t);
++    bytes += q36_gpu_tensor_bytes(g->ple_hist);
++    for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
++        if (q36_layer_is_full_attention(il)) {
++            bytes += (uint64_t)rows * (k_row + v_row) + idx_rows * idx_row;
++        } else {
++            bytes += q36_gpu_tensor_bytes(g->state[il]) + q36_gpu_tensor_bytes(g->hist[il]);
++        }
++    }
++    bytes += (uint64_t)Q36_N_VOCAB * sizeof(float);
++    if (has_mtp) {
++        bytes += 4ull * Q36_N_EMBD * sizeof(float);
++        if (mtp_cached > 0) {
++            uint64_t mtp_idx = g->cache_index ? q36_q4_index_rows(mtp_cached) : mtp_cached;
++            bytes += (uint64_t)mtp_cached * (k_row + v_row) + mtp_idx * idx_row;
++        }
++    }
++    return bytes;
++}
++
++static int q36_q4_save_vk_payload(q36_session *s, FILE *fp, char *err, size_t errlen) {
++    q36_q4_state *st = s->runtime;
++    q36_q4_gpu *g = st->gpu;
++    uint32_t rows = (uint32_t)s->checkpoint.len;
++    bool has_mtp = g->mtp && g->mtp->hidden;
++    uint32_t mtp_cached = has_mtp ? g->mtp->cached : 0;
++    if (!q36_session_ensure_logits_host(s)) {
++        q36_payload_set_err(err, errlen, "failed to read Qwen4 checkpoint logits");
++        return 1;
++    }
++    q36_payload_header header = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_QWEN4_VULKAN, rows};
++    q36_q4_disk_header h = {
++        .model_key = q36_q4_payload_model_key(s->engine),
++        .cache_k = (uint32_t)g->cache.k,
++        .cache_v = (uint32_t)g->cache.v,
++        .cache_aligned = (uint32_t)g->cache.aligned,
++        .cache_index = (uint32_t)g->cache_index,
++        .has_mtp = (uint32_t)has_mtp,
++        .mtp_cached = mtp_cached,
++        .has_logits = 1,
++        .gpu_top2_valid = (uint32_t)s->gpu_top2_valid,
++        .gpu_top2 = {s->gpu_top2[0], s->gpu_top2[1]},
++        .ple_prev = {st->ple_prev[0], st->ple_prev[1], st->ple_prev[2]},
++        .reserved = 0,
++    };
++    if (q36_payload_write_bytes(fp, &header, sizeof(header), err, errlen) ||
++        q36_payload_write_bytes(fp, &h, sizeof(h), err, errlen) ||
++        q36_payload_write_bytes(fp, s->checkpoint.v, (uint64_t)rows * sizeof(int32_t), err, errlen) ||
++        q36_payload_write_tensor(fp, g->ple_hist, q36_gpu_tensor_bytes(g->ple_hist), err, errlen))
++        return 1;
++    uint64_t k_row = q36_kv_cache_row_bytes(g->cache.k, 512);
++    uint64_t v_row = q36_kv_cache_row_bytes(g->cache.v, 512);
++    uint64_t idx_row = 128ull * sizeof(float);
++    uint64_t idx_rows = g->cache_index ? q36_q4_index_rows(rows) : rows;
++    for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
++        if (q36_layer_is_full_attention(il)) {
++            if (q36_payload_write_tensor(fp, g->k[il], (uint64_t)rows * k_row, err, errlen) ||
++                q36_payload_write_tensor(fp, g->value[il], (uint64_t)rows * v_row, err, errlen) ||
++                q36_payload_write_tensor(fp, g->index[il], idx_rows * idx_row, err, errlen))
++                return 1;
++        } else {
++            if (q36_payload_write_tensor(fp, g->state[il], q36_gpu_tensor_bytes(g->state[il]), err, errlen) ||
++                q36_payload_write_tensor(fp, g->hist[il], q36_gpu_tensor_bytes(g->hist[il]), err, errlen))
++                return 1;
++        }
++    }
++    if (q36_payload_write_bytes(fp, s->logits, (uint64_t)Q36_N_VOCAB * sizeof(float), err, errlen))
++        return 1;
++    if (has_mtp) {
++        if (q36_payload_write_tensor(fp, g->mtp->hidden, 4ull * Q36_N_EMBD * sizeof(float), err, errlen))
++            return 1;
++        if (mtp_cached > 0) {
++            uint64_t mtp_idx = g->cache_index ? q36_q4_index_rows(mtp_cached) : mtp_cached;
++            if (q36_payload_write_tensor(fp, g->k[Q36_N_LAYER], (uint64_t)mtp_cached * k_row, err, errlen) ||
++                q36_payload_write_tensor(fp, g->value[Q36_N_LAYER], (uint64_t)mtp_cached * v_row, err, errlen) ||
++                q36_payload_write_tensor(fp, g->index[Q36_N_LAYER], mtp_idx * idx_row, err, errlen))
++                return 1;
++        }
++    }
++    return 0;
++}
++
++static int q36_q4_load_vk_payload(q36_session *s, FILE *fp, uint32_t rows,
++                                  uint64_t remaining, char *err, size_t errlen) {
++    if (!s || s->dist || s->vision_state || !s->engine ||
++        s->engine->backend != Q36_BACKEND_VULKAN ||
++        !q36_variant_is_qwen4(s->engine->variant) ||
++        !rows || rows >= (uint32_t)s->ctx_size) {
++        q36_payload_set_err(err, errlen, "incompatible Qwen4 Vulkan checkpoint");
++        return 1;
++    }
++    q36_q4_state *st = s->runtime;
++    q36_q4_gpu *g = st ? st->gpu : NULL;
++    if (!g || g->first != 0 || g->last + 1 != Q36_N_LAYER) {
++        q36_payload_set_err(err, errlen, "Qwen4 Vulkan runtime unavailable for checkpoint");
++        return 1;
++    }
++    q36_q4_disk_header h;
++    if (q36_payload_read_bytes(fp, &h, sizeof(h), &remaining, err, errlen)) return 1;
++    bool has_mtp = g->mtp && g->mtp->hidden;
++    if (h.model_key != q36_q4_payload_model_key(s->engine) ||
++        h.cache_k != (uint32_t)g->cache.k || h.cache_v != (uint32_t)g->cache.v ||
++        h.cache_aligned != (uint32_t)g->cache.aligned ||
++        h.cache_index != (uint32_t)g->cache_index ||
++        h.has_mtp != (uint32_t)has_mtp || h.mtp_cached > rows || h.has_logits != 1) {
++        q36_payload_set_err(err, errlen, "incompatible Qwen4 Vulkan checkpoint layout");
++        return 1;
++    }
++    uint64_t expected = q36_q4_payload_state_bytes(g, rows, has_mtp, h.mtp_cached);
++    if (remaining != expected) {
++        q36_payload_set_err(err, errlen, "mismatched Qwen4 Vulkan checkpoint size");
++        return 1;
++    }
++    q36_session_invalidate(s);
++    if (!q36_q4_gpu_reset(st) ||
++        !q36_q4_reserve(st, rows, (uint32_t)s->ctx_size) ||
++        !q36_q4_gpu_reserve(g, st->cap, 0)) {
++        q36_payload_set_err(err, errlen, "failed to prepare Qwen4 GPU state for checkpoint");
++        return 1;
++    }
++    s->checkpoint.len = 0;
++    for (uint32_t i = 0; i < rows; i++) {
++        int32_t tok = 0;
++        if (q36_payload_read_bytes(fp, &tok, sizeof(tok), &remaining, err, errlen)) goto fail;
++        if (tok < 0 || (uint32_t)tok >= Q36_N_VOCAB) {
++            q36_payload_set_err(err, errlen, "invalid token in Qwen4 checkpoint");
++            goto fail;
++        }
++        q36_tokens_push(&s->checkpoint, tok);
++    }
++    if (q36_payload_read_tensor(g->ple_hist, fp, q36_gpu_tensor_bytes(g->ple_hist), &remaining, err, errlen))
++        goto fail;
++    uint64_t k_row = q36_kv_cache_row_bytes(g->cache.k, 512);
++    uint64_t v_row = q36_kv_cache_row_bytes(g->cache.v, 512);
++    uint64_t idx_row = 128ull * sizeof(float);
++    uint64_t idx_rows = g->cache_index ? q36_q4_index_rows(rows) : rows;
++    for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
++        if (q36_layer_is_full_attention(il)) {
++            if (q36_payload_read_tensor(g->k[il], fp, (uint64_t)rows * k_row, &remaining, err, errlen) ||
++                q36_payload_read_tensor(g->value[il], fp, (uint64_t)rows * v_row, &remaining, err, errlen) ||
++                q36_payload_read_tensor(g->index[il], fp, idx_rows * idx_row, &remaining, err, errlen))
++                goto fail;
++        } else {
++            if (q36_payload_read_tensor(g->state[il], fp, q36_gpu_tensor_bytes(g->state[il]), &remaining, err, errlen) ||
++                q36_payload_read_tensor(g->hist[il], fp, q36_gpu_tensor_bytes(g->hist[il]), &remaining, err, errlen))
++                goto fail;
++        }
++    }
++    if (q36_payload_read_bytes(fp, s->logits, (uint64_t)Q36_N_VOCAB * sizeof(float), &remaining, err, errlen) ||
++        !q36_gpu_tensor_write(g->base[Q4_LOGITS], 0, s->logits, (uint64_t)Q36_N_VOCAB * sizeof(float))) {
++        q36_payload_set_err(err, errlen, "failed to restore Qwen4 checkpoint logits");
++        goto fail;
++    }
++    if (has_mtp) {
++        if (q36_payload_read_tensor(g->mtp->hidden, fp, 4ull * Q36_N_EMBD * sizeof(float), &remaining, err, errlen))
++            goto fail;
++        if (h.mtp_cached > 0) {
++            uint64_t mtp_idx = g->cache_index ? q36_q4_index_rows(h.mtp_cached) : h.mtp_cached;
++            if (q36_payload_read_tensor(g->k[Q36_N_LAYER], fp, (uint64_t)h.mtp_cached * k_row, &remaining, err, errlen) ||
++                q36_payload_read_tensor(g->value[Q36_N_LAYER], fp, (uint64_t)h.mtp_cached * v_row, &remaining, err, errlen) ||
++                q36_payload_read_tensor(g->index[Q36_N_LAYER], fp, mtp_idx * idx_row, &remaining, err, errlen))
++                goto fail;
++        }
++        g->mtp->cached = h.mtp_cached;
++    }
++    if (remaining != 0 || !q36_gpu_synchronize()) {
++        q36_payload_set_err(err, errlen, "corrupt Qwen4 Vulkan checkpoint trailer");
++        goto fail;
++    }
++    memcpy(st->ple_prev, h.ple_prev, sizeof(st->ple_prev));
++    s->gpu_top2[0] = h.gpu_top2[0];
++    s->gpu_top2[1] = h.gpu_top2[1];
++    s->gpu_top2_valid = h.gpu_top2_valid != 0 && s->gpu_top2[0] >= 0 && s->gpu_top2[1] >= 0;
++    s->logits_host_valid = true;
++    s->checkpoint_valid = true;
++    return 0;
++fail:
++    q36_session_invalidate(s);
++    return 1;
++}
++#endif
++
+ uint64_t q36_session_payload_bytes(q36_session *s) {
+     if (!s || s->vision_state) return 0;
+     uint32_t rows = (uint32_t)s->checkpoint.len;
+@@ -14852,6 +15148,12 @@ uint64_t q36_session_payload_bytes(q36_session *s) {
+                (uint64_t)rows * sizeof(int32_t) + ink_payload_target_bytes(s->runtime, rows, ink_payload_has_logits(s)) +
+                ink_payload_draft_bytes(d, rows, d ? d->pending : 0);
+     }
++    if (q36_q4_payload_eligible(s)) {
++        const q36_q4_gpu *g = ((const q36_q4_state *)s->runtime)->gpu;
++        bool has_mtp = g->mtp && g->mtp->hidden;
++        return sizeof(q36_payload_header) + sizeof(q36_q4_disk_header) +
++               q36_q4_payload_state_bytes(g, rows, has_mtp, has_mtp ? g->mtp->cached : 0);
++    }
+ #endif
+     if (s->dist || s->engine->ink || q36_variant_is_qwen4(s->engine->variant))
+         return sizeof(q36_payload_header) + (uint64_t)rows * sizeof(int32_t);
+@@ -14986,6 +15288,8 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
+ #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+     if (rows && s->ink_disk_cache)
+         return ink_save_vk_payload(s, fp, err, errlen);
++    if (q36_q4_payload_eligible(s))
++        return q36_q4_save_vk_payload(s, fp, err, errlen);
+ #endif
+     if (s->engine->dspark) {
+         q36_session_snapshot snap={0};
+@@ -15178,6 +15482,8 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
+ #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)
+         return ink_load_vk_payload(s, fp, third, remaining, err, errlen);
++    if (version == Q36_PAYLOAD_VERSION_QWEN4_VULKAN)
++        return q36_q4_load_vk_payload(s, fp, third, remaining, err, errlen);
+ #endif
+     if (version == Q36_PAYLOAD_VERSION_INK_STATE)
+         return ink_load_state(s, fp, third, remaining, err, errlen);
+diff --git a/tests/test_qwen4.c b/tests/test_qwen4.c
+index de7c21a..ae0696a 100644
+--- a/tests/test_qwen4.c
++++ b/tests/test_qwen4.c
+@@ -398,7 +398,55 @@ static void test_layer_slices(const char *path) {
+     puts("CPU HC layer slices, PLE and recurrent history: two bit-identical positions");
+ }
+ 
++/* Stock and Huihui UD-IQ2_XXS have the same size, header and layer-0 gate /
++ * output bytes; they differ only inside other tensors such as ffn_down_exps.
++ * A checkpoint key must still tell them apart. */
++static void test_payload_model_key(void) {
++    enum { SIZE = 1 << 20, NT = 3 };
++    uint8_t *a = calloc(SIZE, 1), *b = calloc(SIZE, 1);
++    check(a && b, "allocate synthetic model maps");
++    for (size_t i = 0; i < SIZE; i++) a[i] = b[i] = (uint8_t)(i * 131u + 7u);
++    q36_tensor ts[NT] = {0};
++    for (int i = 0; i < NT; i++) {
++        ts[i].abs_offset = 65536u + (uint64_t)i * 262144u;
++        ts[i].bytes = 262144u;
++    }
++    q36_engine *ea = calloc(1, sizeof(*ea)), *eb = calloc(1, sizeof(*eb));
++    check(ea && eb, "allocate synthetic engines");
++    ea->model.map = a; ea->model.size = SIZE; ea->model.n_tensors = NT; ea->model.tensors = ts;
++    ea->model.tensor_data_pos = 65536u;
++    *eb = *ea;
++    eb->model.map = b;
++    check(q36_q4_payload_model_key(ea) == q36_q4_payload_model_key(eb),
++          "identical weights give the same checkpoint key");
++    q36_engine *ec = calloc(1, sizeof(*ec));
++    check(ec != NULL, "allocate third synthetic engine");
++    *ec = *ea;
++    uint8_t *c = malloc(SIZE);
++    check(c != NULL, "allocate third synthetic map");
++    memcpy(c, a, SIZE);
++    c[ts[2].abs_offset + 100u] ^= 0x5au;   /* a later tensor, like Huihui's ffn_down_exps */
++    ec->model.map = c;
++    check(q36_q4_payload_model_key(ea) != q36_q4_payload_model_key(ec),
++          "weights that differ only in a later tensor give different checkpoint keys");
++    /* Real engines read the samples with pread on the model file instead of faulting the mapping;
++     * both routes must hash the same bytes. */
++    char path[] = "/tmp/q36-key-XXXXXX";
++    int fd = mkstemp(path);
++    check(fd > 0 && write(fd, c, SIZE) == SIZE, "write synthetic model file");
++    q36_engine *ef = calloc(1, sizeof(*ef));
++    check(ef != NULL, "allocate file-backed synthetic engine");
++    *ef = *ec;
++    ef->q4_payload_key = 0;
++    ef->model.fd = fd;
++    check(q36_q4_payload_model_key(ef) == q36_q4_payload_model_key(ec),
++          "file reads and the mapping give the same checkpoint key");
++    close(fd); unlink(path);
++    free(a); free(b); free(c); free(ea); free(eb); free(ec); free(ef);
++}
++
+ int main(int argc, char **argv) {
++    test_payload_model_key();
+     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
+     test_vector_exp(); test_f32_dot(); test_softmax(); test_delta_state(); test_dense_mixed_ffn();
+     test_attention_head(); test_packed_projections(); test_ngram(); test_cache(); test_sparse_tail();
